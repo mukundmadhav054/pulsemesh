@@ -1,6 +1,6 @@
 /**
- * Idempotent worker pool: multi-stream consumer-group consumption, bounded LRU
- * dedupe set, scheduled XAUTOCLAIM recovery, DLQ replay, and graceful drain.
+ * Idempotent worker pool: multi-stream consumer-group consumption, per-job LRU
+ * dedupe, scheduled XAUTOCLAIM recovery, DLQ replay, and deadline-bounded drain.
  */
 import { InMemoryStreams, MAX_DELIVERIES } from '../broker/streams';
 import { TaskEventBatchWriter } from '../storage/batch';
@@ -78,10 +78,11 @@ export class WorkerPool {
   private readonly batchWriter?: TaskEventBatchWriter;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly random: () => number;
-  private readonly processedKeys = new Set<string>();
+  private readonly processedJobs = new Set<string>();
   private readonly dlq: DlqEntry[] = [];
   private readonly stats: PoolStats = { processed: 0, failed: 0, dlq: 0, retried: 0, reclaimed: 0 };
   private running = false;
+  private loopPromise: Promise<void> | null = null;
   private inFlight = 0;
 
   constructor(
@@ -110,12 +111,12 @@ export class WorkerPool {
     return { ...this.stats };
   }
 
-  private rememberProcessed(key: string): void {
-    if (this.processedKeys.size >= this.maxProcessedCache) {
-      const oldest = this.processedKeys.values().next().value;
-      if (oldest !== undefined) this.processedKeys.delete(oldest);
+  private rememberProcessed(jobKey: string): void {
+    if (this.processedJobs.size >= this.maxProcessedCache) {
+      const oldest = this.processedJobs.values().next().value;
+      if (oldest !== undefined) this.processedJobs.delete(oldest);
     }
-    this.processedKeys.add(key);
+    this.processedJobs.add(jobKey);
   }
 
   async processOnce(consumer: string, count = 10): Promise<number> {
@@ -124,7 +125,8 @@ export class WorkerPool {
       const records = this.streams.xreadgroup(stream, this.group, consumer, count);
       totalRead += records.length;
       for (const rec of records) {
-        if (this.processedKeys.has(rec.idempotencyKey)) {
+        const jobKey = `${stream}:${rec.id}`;
+        if (this.processedJobs.has(jobKey)) {
           this.streams.xack(stream, this.group, rec.id);
           this.stats.processed += 1;
           continue;
@@ -150,7 +152,7 @@ export class WorkerPool {
             attempt: rec.deliveries,
           });
           await this.handler(ctx);
-          this.rememberProcessed(rec.idempotencyKey);
+          this.rememberProcessed(jobKey);
           this.streams.xack(stream, this.group, rec.id);
           this.stats.processed += 1;
           this.batchWriter?.add({
@@ -247,15 +249,19 @@ export class WorkerPool {
     this.running = true;
     const interval = opts.intervalMs ?? 50;
     let lastReclaim = Date.now();
-    while (this.running) {
-      const now = Date.now();
-      if (now - lastReclaim >= this.reclaimIntervalMs) {
-        await this.reclaimIdle(consumer, this.reclaimIdleMs);
-        lastReclaim = now;
+    const loop = async () => {
+      while (this.running) {
+        const now = Date.now();
+        if (now - lastReclaim >= this.reclaimIntervalMs) {
+          await this.reclaimIdle(consumer, this.reclaimIdleMs);
+          lastReclaim = now;
+        }
+        const n = await this.processOnce(consumer);
+        if (n === 0 && this.running) await this.sleep(interval);
       }
-      const n = await this.processOnce(consumer);
-      if (n === 0 && this.running) await this.sleep(interval);
-    }
+    };
+    this.loopPromise = loop();
+    await this.loopPromise;
   }
 
   stop(): void {
@@ -265,11 +271,18 @@ export class WorkerPool {
   async drain(timeoutMs = 5_000): Promise<void> {
     this.stop();
     const deadline = Date.now() + timeoutMs;
+    if (this.loopPromise) {
+      const rem = Math.max(0, deadline - Date.now());
+      await Promise.race([this.loopPromise, this.sleep(rem)]);
+    }
     while (this.inFlight > 0 && Date.now() < deadline) {
       await this.sleep(10);
     }
-    if (this.batchWriter) {
-      await this.batchWriter.flush();
+    if (this.batchWriter && this.inFlight === 0) {
+      const rem = Math.max(0, deadline - Date.now());
+      if (rem > 0) {
+        await Promise.race([this.batchWriter.flush(), this.sleep(rem)]);
+      }
       this.batchWriter.close();
     }
   }

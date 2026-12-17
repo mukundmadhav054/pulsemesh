@@ -132,7 +132,9 @@ describe('distributed sharding, security hardening & DLQ replay', () => {
 
       // Process and inspect task lifecycle
       await app.pool.processOnce('test-worker');
-      const taskRes = await httpReq(port, 'GET', `/tasks/${encodeURIComponent(entryId)}`);
+      const unauthOv = await httpReq(port, 'GET', '/api/overview');
+      expect(unauthOv.status).toBe(401);
+      const taskRes = await httpReq(port, 'GET', `/tasks/${encodeURIComponent(entryId)}`, { authorization: 'Bearer super-secret-token' });
       expect(taskRes.status).toBe(200);
       expect(JSON.parse(taskRes.body).status).toBe('SUCCEEDED');
 
@@ -169,7 +171,7 @@ describe('distributed sharding, security hardening & DLQ replay', () => {
           type: 't',
         });
       }
-      app.streams.xreadgroup('pulsemesh:tasks:shard-0', 'pulsemesh-workers', 'stalled', 10);
+      // Even unread/queued unacked jobs trigger 503 backpressure
       const bpRes = await httpReq(
         port,
         'POST',

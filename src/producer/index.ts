@@ -132,7 +132,11 @@ export class IngestService {
     opts: ProducerOptions = {},
   ) {
     this.stream = opts.stream ?? 'pulsemesh:tasks';
-    this.shardCount = Math.max(1, opts.shardCount ?? 1);
+    const shards = opts.shardCount ?? 1;
+    if (!Number.isInteger(shards) || shards < 1) {
+      throw new ValidationError('shardCount must be an integer >= 1');
+    }
+    this.shardCount = shards;
     this.limiter = new SlidingWindowRateLimiter(
       opts.rateLimitMax ?? 1000,
       opts.rateLimitWindowMs ?? 60_000,

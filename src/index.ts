@@ -134,7 +134,7 @@ export function createPulseMeshApp(cfg: AppConfig = {}) {
     rateLimitMax: cfg.rateLimitMax ?? 1000,
   });
   const metrics: PulseMeshMetrics = createMetrics();
-  const memoryDriver = new MemoryDriver();
+  const memoryDriver = new MemoryDriver(1_000);
   const batchWriter = new TaskEventBatchWriter(memoryDriver, { batchSize: 100, flushIntervalMs: 500 });
   const recentTasks = new Map<string, TaskTrackRecord>();
 
@@ -196,7 +196,7 @@ export function createPulseMeshApp(cfg: AppConfig = {}) {
   const totalPendingCount = (): number => {
     let total = 0;
     for (const s of ingest.targetStreams) {
-      total += streams.xpending(s, GROUP).length;
+      total += streams.unackedCount(s, GROUP);
     }
     return total;
   };
@@ -273,6 +273,12 @@ export function createPulseMeshApp(cfg: AppConfig = {}) {
       }
 
       if (req.method === 'GET' && path === '/api/overview') {
+        const auth = checkAuth(req);
+        if (!auth.ok) {
+          res.writeHead(auth.status, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: auth.error }));
+          return;
+        }
         const shards = ingest.targetStreams.map((s) => {
           const pending = streams.xpending(s, GROUP);
           const oldest = pending.reduce((min, r) => Math.min(min, r.enqueuedAt), Date.now());
@@ -303,6 +309,12 @@ export function createPulseMeshApp(cfg: AppConfig = {}) {
       }
 
       if (req.method === 'GET' && path.startsWith('/tasks/')) {
+        const auth = checkAuth(req);
+        if (!auth.ok) {
+          res.writeHead(auth.status, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ error: auth.error }));
+          return;
+        }
         const entryId = decodeURIComponent(path.slice('/tasks/'.length));
         const task = recentTasks.get(entryId);
         if (!task) {
@@ -452,11 +464,17 @@ if (require.main === module) {
   });
   void pool.start('api-worker');
 
-  const shutdown = async () => {
-    server.close();
-    await pool.drain(5_000);
-    await streams.quit?.();
-    process.exit(0);
+  const shutdown = () => {
+    server.close(async () => {
+      await pool.drain(5_000);
+      await streams.quit();
+      process.exit(0);
+    });
+    setTimeout(async () => {
+      await pool.drain(1_000);
+      await streams.quit();
+      process.exit(0);
+    }, 6_000).unref();
   };
   process.on('SIGINT', () => void shutdown());
   process.on('SIGTERM', () => void shutdown());

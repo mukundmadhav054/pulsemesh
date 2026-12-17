@@ -1,6 +1,7 @@
 /**
  * PulseMesh Ops Console — wireframed directly from the Nano Banana design.
- * Zero external runtime dependencies: pure reactive HTML/CSS/SVG served at GET /.
+ * Uses safe DOM textContent rendering (no innerHTML with untrusted task data)
+ * and supports Bearer API token authentication for protected actions.
  */
 export function renderOpsConsoleHtml(): string {
   return `<!doctype html>
@@ -21,7 +22,7 @@ export function renderOpsConsoleHtml(): string {
     .pill.warn { color:#fbbf24; border-color:rgba(245,158,11,.35); background:rgba(245,158,11,.12); }
     .pill.bad { color:#f87171; border-color:rgba(239,68,68,.35); background:rgba(239,68,68,.12); }
     .pill.info { color:#38bdf8; border-color:rgba(56,189,248,.35); background:rgba(56,189,248,.12); }
-    .kpis { display:flex; flex-wrap:wrap; gap:8px; }
+    .kpis { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
     .grid-top { display:grid; grid-template-columns:2fr 1fr; gap:14px; }
     .shards { display:grid; grid-template-columns:repeat(4,1fr); gap:10px; }
     .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; }
@@ -37,6 +38,7 @@ export function renderOpsConsoleHtml(): string {
     .btn.amber { background:#d97706; border-color:#f59e0b; color:#fff; }
     .btn.cyan { background:#0284c7; border-color:#38bdf8; color:#fff; }
     .btn.red { background:#dc2626; border-color:#ef4444; color:#fff; }
+    input.tok { border:1px solid var(--border); background:#020617; color:var(--text); border-radius:8px; padding:5px 10px; font-size:11px; width:170px; }
     pre { margin:0; background:#020617; border:1px solid var(--border); border-radius:8px; padding:10px; font-size:11px; overflow:auto; max-height:190px; color:#cbd5e1; }
     .row-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
     @media (max-width: 1024px) { .grid-top, .grid-main { grid-template-columns:1fr; } .shards { grid-template-columns:repeat(2,1fr); } }
@@ -56,6 +58,7 @@ export function renderOpsConsoleHtml(): string {
         <span id="kpiDlq" class="pill warn">DLQ: 0</span>
         <span id="kpiBackpressure" class="pill ok">Backpressure: NORMAL</span>
         <span id="kpiAuth" class="pill info">Auth: Open Dev</span>
+        <input id="apiKeyInput" class="tok" type="password" placeholder="Bearer API Key (optional)" aria-label="PulseMesh API Key" />
       </div>
     </header>
 
@@ -81,6 +84,7 @@ export function renderOpsConsoleHtml(): string {
             </div>
           </div>
         </div>
+        <div id="actionStatus" class="sub" style="margin-top:8px;">Ready.</div>
       </div>
     </section>
 
@@ -113,9 +117,26 @@ export function renderOpsConsoleHtml(): string {
 
   <script>
     let latestDlqId = null;
+    function authHeaders(extra) {
+      const h = Object.assign({}, extra || {});
+      const tok = document.getElementById('apiKeyInput').value.trim();
+      if (tok) h['authorization'] = 'Bearer ' + tok;
+      return h;
+    }
+
+    function cell(text) {
+      const td = document.createElement('td');
+      td.textContent = text;
+      return td;
+    }
+
     async function refresh() {
       try {
-        const res = await fetch('/api/overview');
+        const res = await fetch('/api/overview', { headers: authHeaders() });
+        if (!res.ok) {
+          document.getElementById('actionStatus').textContent = 'Overview returned HTTP ' + res.status + ' (enter API key if protected)';
+          return;
+        }
         const data = await res.json();
         document.getElementById('kpiProcessed').textContent = 'Processed: ' + data.stats.processed;
         document.getElementById('kpiDepth').textContent = 'Queue Depth: ' + data.totalPending;
@@ -130,19 +151,47 @@ export function renderOpsConsoleHtml(): string {
         document.getElementById('rlBar').style.width = Math.max(2, (data.rateLimiter.remaining / data.rateLimiter.limit) * 100) + '%';
 
         const sg = document.getElementById('shardsGrid');
-        sg.innerHTML = data.shards.map((s) =>
-          '<div class="card"><h2>' + s.name + '<span class="pill ok">ONLINE</span></h2>' +
-          '<div class="big">' + s.xlen + ' <span class="sub">msgs</span></div>' +
-          '<div class="sub">Pending: ' + s.pending + ' · Lag: ' + s.lagMs + 'ms</div></div>'
-        ).join('');
+        sg.replaceChildren();
+        for (const s of data.shards) {
+          const card = document.createElement('div');
+          card.className = 'card';
+          const h2 = document.createElement('h2');
+          h2.textContent = s.name + ' ';
+          const pill = document.createElement('span');
+          pill.className = 'pill ok';
+          pill.textContent = 'ONLINE';
+          h2.appendChild(pill);
+          const big = document.createElement('div');
+          big.className = 'big';
+          big.textContent = String(s.xlen) + ' msgs';
+          const sub = document.createElement('div');
+          sub.className = 'sub';
+          sub.textContent = 'Pending: ' + s.pending + ' · Lag: ' + s.lagMs + 'ms';
+          card.append(h2, big, sub);
+          sg.appendChild(card);
+        }
 
         document.getElementById('taskCount').textContent = data.recentTasks.length + ' recent';
-        document.getElementById('taskRows').innerHTML = data.recentTasks.map((t) => {
+        const tbody = document.getElementById('taskRows');
+        tbody.replaceChildren();
+        for (const t of data.recentTasks) {
+          const tr = document.createElement('tr');
           const tone = t.status === 'SUCCEEDED' ? 'ok' : t.status === 'DLQ' || t.status === 'FAILED' ? 'bad' : 'info';
-          return '<tr><td>' + (t.traceId || '-') + '</td><td>' + t.entryId + '</td><td>' + t.partitionKey +
-            '</td><td>' + (t.payloadHash || '-') + '</td><td><span class="pill ' + tone + '">' + t.status +
-            '</span></td><td>' + t.attempt + '/5</td></tr>';
-        }).join('');
+          const statusTd = document.createElement('td');
+          const badge = document.createElement('span');
+          badge.className = 'pill ' + tone;
+          badge.textContent = t.status;
+          statusTd.appendChild(badge);
+          tr.append(
+            cell(t.traceId || '-'),
+            cell(t.entryId),
+            cell(t.partitionKey),
+            cell(t.payloadHash || '-'),
+            statusTd,
+            cell(String(t.attempt) + '/5'),
+          );
+          tbody.appendChild(tr);
+        }
 
         document.getElementById('dlqCount').textContent = data.dlq.length + ' items';
         if (data.dlq.length > 0) {
@@ -159,15 +208,16 @@ export function renderOpsConsoleHtml(): string {
 
     async function injectTask(poison) {
       const key = 'ui-' + Date.now() + '-' + Math.random().toString(16).slice(2,6);
-      await fetch('/ingest', {
+      const r = await fetch('/ingest', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'idempotency-key': key },
+        headers: authHeaders({ 'content-type': 'application/json', 'idempotency-key': key }),
         body: JSON.stringify({
           type: poison ? 'ops.poison_demo' : 'telemetry.ingest',
           partitionKey: 'org:' + (Math.floor(Math.random()*4)+1),
           payload: poison ? { simulatePoison: true, ts: Date.now() } : { seq: Date.now() }
         })
       });
+      document.getElementById('actionStatus').textContent = 'POST /ingest -> HTTP ' + r.status;
       setTimeout(refresh, 150);
     }
 
@@ -175,21 +225,25 @@ export function renderOpsConsoleHtml(): string {
       const key = 'conflict-demo-' + Math.floor(Date.now() / 10000);
       await fetch('/ingest', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'idempotency-key': key },
+        headers: authHeaders({ 'content-type': 'application/json', 'idempotency-key': key }),
         body: JSON.stringify({ type: 'ops.check', partitionKey: 'org:1', payload: { v: 1 } })
       });
       const r = await fetch('/ingest', {
         method: 'POST',
-        headers: { 'content-type': 'application/json', 'idempotency-key': key },
+        headers: authHeaders({ 'content-type': 'application/json', 'idempotency-key': key }),
         body: JSON.stringify({ type: 'ops.check', partitionKey: 'org:1', payload: { v: 2 } })
       });
-      alert('Second POST with same Idempotency-Key + different payload returned HTTP ' + r.status);
+      document.getElementById('actionStatus').textContent = 'Idempotency conflict probe returned HTTP ' + r.status;
       refresh();
     }
 
     async function replayFirstDlq() {
       if (!latestDlqId) return;
-      await fetch('/dlq/' + encodeURIComponent(latestDlqId) + '/replay', { method: 'POST' });
+      const r = await fetch('/dlq/' + encodeURIComponent(latestDlqId) + '/replay', {
+        method: 'POST',
+        headers: authHeaders()
+      });
+      document.getElementById('actionStatus').textContent = 'POST /dlq/.../replay -> HTTP ' + r.status;
       setTimeout(refresh, 150);
     }
 

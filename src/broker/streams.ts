@@ -215,7 +215,7 @@ export class InMemoryStreams implements StreamBroker {
       if (out.length >= count) break;
       if (rec.owner === null || rec.owner === consumer) continue;
       if (now - rec.deliveredAt < minIdleMs) continue;
-      rec.deliveries += 1;
+      // Transfer ownership without burning a delivery/retry attempt
       rec.deliveredAt = now;
       rec.owner = consumer;
       out.push({ ...rec });
@@ -234,6 +234,15 @@ export class InMemoryStreams implements StreamBroker {
 
   ackedCount(stream: string, group: string): number {
     return this.groupAcks(stream, group).size;
+  }
+
+  unackedCount(stream: string, group: string): number {
+    const acked = this.groupAcks(stream, group);
+    let count = 0;
+    for (const rec of this.streams.get(stream) ?? []) {
+      if (!acked.has(rec.id)) count += 1;
+    }
+    return count;
   }
 
   get(stream: string, id: string): StreamRecord | undefined {
@@ -294,28 +303,35 @@ export class RedisStreamBroker implements StreamBroker {
   async xadd(stream: string, fields: StreamFields): Promise<string> {
     const client = await this.getClient();
     const dedupeKey = `pulsemesh:idem:${stream}:${fields.idempotencyKey}`;
-    const existing = await client.get(dedupeKey);
-    if (existing) {
-      const parsed = JSON.parse(existing) as { entryId: string; payloadHash?: string };
-      if (parsed.payloadHash && fields.payloadHash && parsed.payloadHash !== fields.payloadHash) {
-        throw new Error(`idempotency conflict for key ${fields.idempotencyKey}`);
-      }
-      return parsed.entryId;
+    const lua = `
+      local existing = redis.call('GET', KEYS[1])
+      if existing then
+        local decoded = cjson.decode(existing)
+        if decoded.payloadHash and ARGV[5] ~= '' and decoded.payloadHash ~= ARGV[5] then
+          return {'CONFLICT', decoded.entryId}
+        end
+        return {'DUP', decoded.entryId}
+      end
+      local id = redis.call('XADD', KEYS[2], '*', 'idempotencyKey', ARGV[1], 'partitionKey', ARGV[2], 'body', ARGV[3], 'type', ARGV[4], 'payloadHash', ARGV[5])
+      local meta = cjson.encode({ entryId = id, payloadHash = ARGV[5] })
+      redis.call('SET', KEYS[1], meta, 'PX', tonumber(ARGV[6]))
+      return {'NEW', id}
+    `;
+    const res = (await client.eval(lua, {
+      keys: [dedupeKey, stream],
+      arguments: [
+        fields.idempotencyKey,
+        fields.partitionKey,
+        fields.body,
+        fields.type,
+        fields.payloadHash ?? '',
+        '3600000',
+      ],
+    })) as [string, string];
+    if (res[0] === 'CONFLICT') {
+      throw new Error(`idempotency conflict for key ${fields.idempotencyKey}`);
     }
-    const entryId = await client.xAdd(
-      stream,
-      '*',
-      {
-        idempotencyKey: fields.idempotencyKey,
-        partitionKey: fields.partitionKey,
-        body: fields.body,
-        type: fields.type,
-        payloadHash: fields.payloadHash ?? '',
-      },
-      { TRIM: { strategy: 'MAXLEN', strategyModifier: '~', threshold: 20_000 } },
-    );
-    await client.set(dedupeKey, JSON.stringify({ entryId, payloadHash: fields.payloadHash }), { PX: 3_600_000 });
-    return entryId;
+    return res[1] ?? '';
   }
 
   async xreadgroup(stream: string, group: string, consumer: string, count = 10): Promise<StreamRecord[]> {
@@ -352,22 +368,29 @@ export class RedisStreamBroker implements StreamBroker {
   async xautoclaim(stream: string, group: string, consumer: string, minIdleMs: number, count = 10): Promise<StreamRecord[]> {
     const client = await this.getClient();
     await this.ensureGroup(stream, group);
-    const claimed = await client.xAutoClaim(stream, group, consumer, minIdleMs, '0-0', { COUNT: count });
-    return (claimed?.messages ?? []).map((msg: any) => {
-      const d = (this.deliveries.get(msg.id) ?? 1) + 1;
-      this.deliveries.set(msg.id, d);
-      return {
-        id: msg.id,
-        idempotencyKey: msg.message?.idempotencyKey ?? '',
-        partitionKey: msg.message?.partitionKey ?? '',
-        body: msg.message?.body ?? '{}',
-        type: msg.message?.type ?? 'unknown',
-        deliveries: d,
-        enqueuedAt: Number(String(msg.id).split('-')[0] ?? Date.now()),
-        deliveredAt: Date.now(),
-        owner: consumer,
-      };
-    });
+    const out: StreamRecord[] = [];
+    let cursor = '0-0';
+    do {
+      const claimed = await client.xAutoClaim(stream, group, consumer, minIdleMs, cursor, {
+        COUNT: Math.max(1, count - out.length),
+      });
+      cursor = claimed?.nextId ?? '0-0';
+      for (const msg of claimed?.messages ?? []) {
+        const d = this.deliveries.get(msg.id) ?? 1;
+        out.push({
+          id: msg.id,
+          idempotencyKey: msg.message?.idempotencyKey ?? '',
+          partitionKey: msg.message?.partitionKey ?? '',
+          body: msg.message?.body ?? '{}',
+          type: msg.message?.type ?? 'unknown',
+          deliveries: d,
+          enqueuedAt: Number(String(msg.id).split('-')[0] ?? Date.now()),
+          deliveredAt: Date.now(),
+          owner: consumer,
+        });
+      }
+    } while (cursor !== '0-0' && out.length < count);
+    return out;
   }
 
   async xpending(stream: string, group: string): Promise<StreamRecord[]> {

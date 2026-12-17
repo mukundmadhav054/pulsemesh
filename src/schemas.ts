@@ -24,7 +24,7 @@ function canonicalStringify(value: unknown): string {
 
 export function computePayloadHash(type: string, partitionKey: string, payload: unknown): string {
   const h = crypto.createHash('sha256');
-  h.update(`${type}|${partitionKey}|${canonicalStringify(payload)}`);
+  h.update(JSON.stringify([type, partitionKey, canonicalStringify(payload)]));
   return `sha256:${h.digest('hex').slice(0, 16)}`;
 }
 
