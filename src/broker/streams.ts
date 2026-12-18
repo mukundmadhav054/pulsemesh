@@ -3,6 +3,10 @@
  * payload-hashed idempotency, and unified async StreamBroker interface.
  */
 
+import type { createClient } from 'redis';
+
+export type RedisClient = ReturnType<typeof createClient>;
+
 export interface StreamFields {
   idempotencyKey: string;
   partitionKey: string;
@@ -288,21 +292,28 @@ export class InMemoryStreams implements StreamBroker {
 }
 
 export class RedisStreamBroker implements StreamBroker {
-  private client: any = null;
+  private client: RedisClient | null = null;
   private readonly deliveries = new Map<string, number>();
 
-  constructor(private readonly url: string) {}
+  constructor(
+    private readonly url: string,
+    private readonly clientFactory?: () => Promise<RedisClient>,
+  ) {}
 
   private deliveryKey(stream: string, group: string, id: string): string {
     return `${stream}\0${group}\0${id}`;
   }
 
-  private async getClient(): Promise<any> {
+  private async getClient(): Promise<RedisClient> {
     if (!this.client) {
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const { createClient } = require('redis') as typeof import('redis');
-      this.client = createClient({ url: this.url });
-      await this.client.connect();
+      if (this.clientFactory) {
+        this.client = await this.clientFactory();
+      } else {
+        // eslint-disable-next-line @typescript-eslint/no-require-imports
+        const { createClient } = require('redis') as typeof import('redis');
+        this.client = createClient({ url: this.url });
+        await this.client.connect();
+      }
     }
     return this.client;
   }
@@ -339,13 +350,13 @@ export class RedisStreamBroker implements StreamBroker {
       return {'NEW', id}
     `;
     const res = (await client.eval(lua, {
-      keys: [dedupeKey, stream],
+      keys: [String(dedupeKey), String(stream)],
       arguments: [
-        fields.idempotencyKey,
-        fields.partitionKey,
-        fields.body,
-        fields.type,
-        fields.payloadHash ?? '',
+        String(fields.idempotencyKey),
+        String(fields.partitionKey),
+        String(fields.body),
+        String(fields.type),
+        String(fields.payloadHash ?? ''),
         '3600000',
       ],
     })) as [string, string];
@@ -398,6 +409,7 @@ export class RedisStreamBroker implements StreamBroker {
       });
       cursor = claimed?.nextId ?? '0-0';
       for (const msg of claimed?.messages ?? []) {
+        if (!msg) continue;
         const d = this.deliveries.get(this.deliveryKey(stream, group, msg.id)) ?? 1;
         out.push({
           id: msg.id,
@@ -422,7 +434,7 @@ export class RedisStreamBroker implements StreamBroker {
     const count = Math.min(summary?.pending ?? 0, 100);
     if (count === 0) return [];
     const range = await client.xPendingRange(stream, group, '-', '+', count);
-    return (range ?? []).map((p: any) => ({
+    return (range ?? []).map((p) => ({
       id: p.id,
       idempotencyKey: '',
       partitionKey: '',
