@@ -229,4 +229,12 @@ describe('distributed sharding, security hardening & DLQ replay', () => {
       await new Promise<void>((r) => app.server.close(() => r()));
     }
   });
+
+
+  it('enforces idempotency across shards when using StreamBroker.xadd with shared dedupeScope', () => {
+    const streams = new InMemoryStreams();
+    const id1 = streams.xadd('pulsemesh:tasks:shard-0', { idempotencyKey: 'shared-scope-k', partitionKey: 'a', body: '{}', type: 't', payloadHash: 'h1' }, 'pulsemesh:tasks');
+    const id2 = streams.xadd('pulsemesh:tasks:shard-1', { idempotencyKey: 'shared-scope-k', partitionKey: 'a', body: '{}', type: 't', payloadHash: 'h1' }, 'pulsemesh:tasks');
+    expect(id2).toBe(id1);
+  });
 });

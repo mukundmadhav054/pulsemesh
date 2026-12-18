@@ -26,7 +26,7 @@ export interface XAddDetailedResult {
 }
 
 export interface StreamBroker {
-  xadd(stream: string, fields: StreamFields): Promise<string> | string;
+  xadd(stream: string, fields: StreamFields, dedupeScope?: string): Promise<string> | string;
   ensureGroup?(stream: string, group: string): Promise<void>;
   xreadgroup(stream: string, group: string, consumer: string, count?: number): Promise<StreamRecord[]> | StreamRecord[];
   xack(stream: string, group: string, id: string): Promise<number> | number;
@@ -188,8 +188,8 @@ export class InMemoryStreams implements StreamBroker {
     return { entryId: record.id, deduplicated: false, conflict: false };
   }
 
-  xadd(stream: string, fields: StreamFields): string {
-    return this.xaddDetailed(stream, fields).entryId;
+  xadd(stream: string, fields: StreamFields, dedupeScope = stream): string {
+    return this.xaddDetailed(stream, fields, Date.now(), dedupeScope).entryId;
   }
 
   xreadgroup(stream: string, group: string, consumer: string, count = 10): StreamRecord[] {
@@ -321,9 +321,9 @@ export class RedisStreamBroker implements StreamBroker {
     }
   }
 
-  async xadd(stream: string, fields: StreamFields): Promise<string> {
+  async xadd(stream: string, fields: StreamFields, dedupeScope = stream): Promise<string> {
     const client = await this.getClient();
-    const dedupeKey = `pulsemesh:idem:${encodeURIComponent(stream)}:${encodeURIComponent(fields.idempotencyKey)}`;
+    const dedupeKey = `pulsemesh:idem:${encodeURIComponent(dedupeScope)}:${encodeURIComponent(fields.idempotencyKey)}`;
     const lua = `
       local existing = redis.call('GET', KEYS[1])
       if existing then
