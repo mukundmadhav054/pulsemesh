@@ -1,4 +1,4 @@
-/** Batched PostgreSQL writer with pooled-connection semantics. */
+/** Batched PostgreSQL writer with pooled-connection semantics and bounded memory driver. */
 
 export type TaskStatus = 'ENQUEUED' | 'PROCESSING' | 'SUCCEEDED' | 'FAILED' | 'DLQ';
 
@@ -15,26 +15,26 @@ export interface TaskEventRow {
 }
 
 export interface PoolConfig {
-  /** Max pooled connections. Defaults to max(4, cpuCount). */
   maxConnections?: number;
-  /** How long to wait for a connection before throwing. */
   acquireTimeoutMs?: number;
-  /** Flush when this many rows accumulate. */
   batchSize?: number;
-  /** Flush at least this often. */
   flushIntervalMs?: number;
 }
 
 export interface DbDriver {
-  /** Execute a multi-row INSERT of already-escaped rows. */
   insertMany(rows: TaskEventRow[]): Promise<number>;
 }
 
-/** In-memory driver used by tests (records what would have been inserted). */
+/** Bounded in-memory driver used by tests and live fallback. */
 export class MemoryDriver implements DbDriver {
   readonly inserted: TaskEventRow[] = [];
+  constructor(private readonly maxRows: number = 10_000) {}
+
   async insertMany(rows: TaskEventRow[]): Promise<number> {
     this.inserted.push(...rows);
+    if (this.inserted.length > this.maxRows) {
+      this.inserted.splice(0, this.inserted.length - this.maxRows);
+    }
     return rows.length;
   }
 }
@@ -46,12 +46,13 @@ export function resolvePoolSize(cpuCount: number, maxConnections?: number): numb
 
 /**
  * Accumulates task events and flushes them as a single multi-row INSERT,
- * either when `batchSize` is reached or on `flush()` / interval tick.
+ * tracking all in-flight flushes so drain() waits cleanly for persistence.
  */
 export class TaskEventBatchWriter {
   private buffer: TaskEventRow[] = [];
   private timer: ReturnType<typeof setInterval> | null = null;
   private readonly batchSize: number;
+  private readonly inFlight = new Set<Promise<number>>();
 
   constructor(
     private readonly driver: DbDriver,
@@ -75,10 +76,22 @@ export class TaskEventBatchWriter {
   }
 
   async flush(): Promise<number> {
-    if (this.buffer.length === 0) return 0;
-    const rows = this.buffer;
-    this.buffer = [];
-    return this.driver.insertMany(rows);
+    let total = 0;
+    if (this.buffer.length > 0) {
+      const rows = this.buffer;
+      this.buffer = [];
+      const p = this.driver.insertMany(rows);
+      this.inFlight.add(p);
+      try {
+        total += await p;
+      } finally {
+        this.inFlight.delete(p);
+      }
+    }
+    if (this.inFlight.size > 0) {
+      await Promise.allSettled(Array.from(this.inFlight));
+    }
+    return total;
   }
 
   get pending(): number {

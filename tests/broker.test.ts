@@ -47,3 +47,44 @@ describe('broker ack tracking (XADD/XREADGROUP/XACK)', () => {
     expect(s.xpending('tasks', 'g')).toHaveLength(3);
   });
 });
+
+
+import { RedisStreamBroker, type RedisClient } from '../src/broker/streams';
+
+describe('RedisStreamBroker typed client contract', () => {
+  it('invokes client.eval with string keys/arguments, handles dedupeScope & null xAutoClaim entries', async () => {
+    const evalCalls: Array<{ script: string; opts: { keys: string[]; arguments: string[] } }> = [];
+    const fakeClient = {
+      connect: async () => undefined,
+      quit: async () => undefined,
+      ping: async () => 'PONG',
+      xGroupCreate: async () => 'OK',
+      eval: async (script: string, opts: { keys: string[]; arguments: string[] }) => {
+        evalCalls.push({ script, opts });
+        return ['NEW', '1700000000000-0'];
+      },
+      xAutoClaim: async () => ({
+        nextId: '0-0',
+        messages: [
+          null,
+          { id: '1700000000000-0', message: { idempotencyKey: 'k1', partitionKey: 'p1', body: '{"v":2}', type: 'job' } },
+        ],
+      }),
+    } as unknown as RedisClient;
+
+    const broker = new RedisStreamBroker('redis://localhost:6379', async () => fakeClient);
+    const id = await broker.xadd(
+      'pulsemesh:tasks:shard-0',
+      { idempotencyKey: 'k1', partitionKey: 'p1', body: '{"v":2}', type: 'job', payloadHash: 'sha256:abc' },
+      'pulsemesh:tasks',
+    );
+    expect(id).toBe('1700000000000-0');
+    expect(evalCalls).toHaveLength(1);
+    expect(evalCalls[0]?.opts.keys).toEqual(['pulsemesh:idem:pulsemesh%3Atasks:k1', 'pulsemesh:tasks:shard-0']);
+    expect(evalCalls[0]?.opts.arguments).toEqual(['k1', 'p1', '{"v":2}', 'job', 'sha256:abc', '3600000']);
+
+    const reclaimed = await broker.xautoclaim('pulsemesh:tasks:shard-0', 'g', 'c2', 0);
+    expect(reclaimed).toHaveLength(1);
+    expect(reclaimed[0]?.id).toBe('1700000000000-0');
+  });
+});
