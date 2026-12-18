@@ -323,7 +323,7 @@ export class RedisStreamBroker implements StreamBroker {
 
   async xadd(stream: string, fields: StreamFields): Promise<string> {
     const client = await this.getClient();
-    const dedupeKey = `pulsemesh:idem:${stream}:${fields.idempotencyKey}`;
+    const dedupeKey = `pulsemesh:idem:${encodeURIComponent(stream)}:${encodeURIComponent(fields.idempotencyKey)}`;
     const lua = `
       local existing = redis.call('GET', KEYS[1])
       if existing then

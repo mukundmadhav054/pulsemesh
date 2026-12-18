@@ -235,7 +235,7 @@ export class WorkerPool {
   replayDlq(entryId: string): { replayedEntryId: string; stream: string } | null {
     const idx = this.dlq.findIndex((e) => e.entryId === entryId);
     if (idx < 0) return null;
-    const entry = this.dlq.splice(idx, 1)[0]!;
+    const entry = this.dlq[idx]!;
     const replayKey = `${entry.idempotencyKey}:replay:${entry.entryId}:${Date.now()}:${this.replaySeq++}`;
     const replayedEntryId = this.streams.xadd(entry.stream, {
       idempotencyKey: replayKey,
@@ -243,6 +243,7 @@ export class WorkerPool {
       body: entry.body,
       type: entry.type,
     });
+    this.dlq.splice(idx, 1);
     return { replayedEntryId, stream: entry.stream };
   }
 

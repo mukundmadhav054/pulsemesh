@@ -428,6 +428,11 @@ export function createPulseMeshApp(cfg: AppConfig = {}) {
           throw new ValidationError('request body must be a JSON object');
         }
         const parsed = rawParsed as Record<string, unknown>;
+        if (totalPendingCount() >= maxQueueDepth) {
+          res.writeHead(503, { 'content-type': 'application/json', 'retry-after': '2' });
+          res.end(JSON.stringify({ error: 'backpressure active: queue depth watermark reached' }));
+          return;
+        }
         const idempotencyKey =
           (req.headers['idempotency-key'] as string | undefined) ??
           (typeof parsed['idempotencyKey'] === 'string' ? parsed['idempotencyKey'] : undefined);
