@@ -4,7 +4,7 @@
  */
 import * as crypto from 'crypto';
 import * as http from 'http';
-import { InMemoryStreams } from './broker/streams';
+import { IdempotencyCapacityError, InMemoryStreams } from './broker/streams';
 import {
   IdempotencyConflictError,
   IdempotencyKeyRequiredError,
@@ -163,8 +163,23 @@ export function createPulseMeshApp(cfg: AppConfig = {}) {
     async (ctx) => {
       const end = metrics.processingDuration.startTimer({ type: ctx.type });
       try {
-        recordTaskState({ entryId: ctx.entryId, status: 'PROCESSING', attempt: ctx.attempt });
+        recordTaskState({
+          entryId: ctx.entryId,
+          stream: ctx.stream,
+          type: ctx.type,
+          partitionKey: ctx.partitionKey,
+          idempotencyKey: ctx.idempotencyKey,
+          status: 'PROCESSING',
+          attempt: ctx.attempt,
+        });
         const env = decodeEnvelope<{ simulatePoison?: boolean }>(ctx.body);
+        if (env.payloadHash || env.traceparent) {
+          recordTaskState({
+            entryId: ctx.entryId,
+            payloadHash: env.payloadHash ?? '',
+            traceId: env.traceparent?.split('-')[1] ?? '',
+          });
+        }
         if (env.payload && typeof env.payload === 'object' && env.payload.simulatePoison === true) {
           throw new Error('simulated poison pill failure');
         }
@@ -223,10 +238,14 @@ export function createPulseMeshApp(cfg: AppConfig = {}) {
     const traceId = traceparent.split('-')[1] ?? '';
     setSecurityHeaders(res, traceparent);
 
-    const url = new URL(req.url ?? '/', 'http://localhost');
-    const path = url.pathname;
-
     try {
+      let path = '/';
+      try {
+        const url = new URL(req.url ?? '/', 'http://localhost');
+        path = url.pathname;
+      } catch {
+        throw new ValidationError('invalid request target');
+      }
       if (req.method === 'GET' && path === '/') {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         res.end(renderOpsConsoleHtml());
@@ -347,11 +366,35 @@ export function createPulseMeshApp(cfg: AppConfig = {}) {
           return;
         }
         const entryId = decodeURIComponent(path.slice('/dlq/'.length, -'/replay'.length));
+        const dlqEntry = pool.dlqEntries.find((e) => e.entryId === entryId);
         const replayed = pool.replayDlq(entryId);
         if (!replayed) {
           res.writeHead(404, { 'content-type': 'application/json' });
           res.end(JSON.stringify({ error: 'dlq entry not found' }));
           return;
+        }
+        if (dlqEntry) {
+          let payloadHash = '';
+          let traceIdFromEnv = '';
+          try {
+            const env = decodeEnvelope(dlqEntry.body);
+            payloadHash = env.payloadHash ?? '';
+            traceIdFromEnv = env.traceparent?.split('-')[1] ?? '';
+          } catch {
+            // keep defaults if DLQ entry had malformed JSON body
+          }
+          const replayedRec = streams.get(replayed.stream, replayed.replayedEntryId);
+          recordTaskState({
+            entryId: replayed.replayedEntryId,
+            stream: replayed.stream,
+            type: dlqEntry.type,
+            partitionKey: dlqEntry.partitionKey,
+            idempotencyKey: replayedRec?.idempotencyKey ?? dlqEntry.idempotencyKey,
+            payloadHash,
+            traceId: traceIdFromEnv,
+            status: 'ENQUEUED',
+            attempt: 0,
+          });
         }
         res.writeHead(202, { 'content-type': 'application/json' });
         res.end(JSON.stringify(replayed));
@@ -375,12 +418,16 @@ export function createPulseMeshApp(cfg: AppConfig = {}) {
           return;
         }
         const raw = await readBodyBounded(req, maxBodyBytes);
-        let parsed: Record<string, unknown>;
+        let rawParsed: unknown;
         try {
-          parsed = JSON.parse(raw) as Record<string, unknown>;
+          rawParsed = JSON.parse(raw);
         } catch {
           throw new ValidationError('request body must be valid JSON');
         }
+        if (typeof rawParsed !== 'object' || rawParsed === null || Array.isArray(rawParsed)) {
+          throw new ValidationError('request body must be a JSON object');
+        }
+        const parsed = rawParsed as Record<string, unknown>;
         const idempotencyKey =
           (req.headers['idempotency-key'] as string | undefined) ??
           (typeof parsed['idempotencyKey'] === 'string' ? parsed['idempotencyKey'] : undefined);
@@ -434,6 +481,10 @@ export function createPulseMeshApp(cfg: AppConfig = {}) {
       } else if (err instanceof IdempotencyConflictError) {
         status = 409;
         message = err.message;
+      } else if (err instanceof IdempotencyCapacityError) {
+        status = 503;
+        message = err.message;
+        res.setHeader('retry-after', '2');
       } else if (err instanceof RateLimitError) {
         status = 429;
         message = err.message;

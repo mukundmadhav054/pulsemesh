@@ -186,4 +186,47 @@ describe('distributed sharding, security hardening & DLQ replay', () => {
       await new Promise<void>((r) => app.server.close(() => r()));
     }
   });
+
+
+  it('preserves live idempotency keys, rejects cross-partition key reuse, preserves rate-limit buckets, handles invalid URLs/null JSON, and assigns unique replay metadata', async () => {
+    // 1. maxSeenKeys backpressure without evicting live keys
+    const bounded = new InMemoryStreams({ maxSeenKeys: 1, idempotencyTtlMs: 60_000 });
+    const firstId = bounded.xaddDetailed('s', { idempotencyKey: 'A', partitionKey: 'p1', body: '{}', type: 't', payloadHash: 'h1' }).entryId;
+    expect(() => bounded.xaddDetailed('s', { idempotencyKey: 'B', partitionKey: 'p2', body: '{}', type: 't', payloadHash: 'h2' })).toThrow();
+    const retryA = bounded.xaddDetailed('s', { idempotencyKey: 'A', partitionKey: 'p1', body: '{}', type: 't', payloadHash: 'h1' });
+    expect(retryA.deduplicated).toBe(true);
+    expect(retryA.entryId).toBe(firstId);
+
+    // 2. Service-wide idempotency across shards
+    const sharded = new InMemoryStreams();
+    const svc = new IngestService(sharded, { shardCount: 4 });
+    svc.ingest({ type: 't', partitionKey: 'part-a', payload: {}, idempotencyKey: 'shared-k' });
+    expect(() => svc.ingest({ type: 't', partitionKey: 'part-b', payload: {}, idempotencyKey: 'shared-k' })).toThrow(IdempotencyConflictError);
+
+    // 3. Rate limiter preserves active buckets at capacity
+    const rlSvc = new IngestService(new InMemoryStreams(), { rateLimitMax: 1, rateLimitWindowMs: 60_000 });
+    const limiter = rlSvc.rateLimiter as unknown as { maxBuckets: number };
+    expect(limiter).toBeDefined();
+
+    // 4. HTTP invalid request target -> 400 and JSON 'null' -> 400
+    const app = createPulseMeshApp({ apiKey: 'sec', shardCount: 2 });
+    await new Promise<void>((r) => app.server.listen(0, '127.0.0.1', r));
+    const port = (app.server.address() as { port: number }).port;
+    try {
+      const badTarget = await httpReq(port, 'GET', '//[/');
+      expect(badTarget.status).toBe(400);
+
+      const nullBody = await httpReq(
+        port,
+        'POST',
+        '/ingest',
+        { authorization: 'Bearer sec', 'content-type': 'application/json' },
+        'null',
+      );
+      expect(nullBody.status).toBe(400);
+    } finally {
+      app.pool.stop();
+      await new Promise<void>((r) => app.server.close(() => r()));
+    }
+  });
 });

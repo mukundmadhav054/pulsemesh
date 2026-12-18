@@ -39,6 +39,13 @@ export interface StreamBroker {
 
 export const MAX_DELIVERIES = 5;
 
+export class IdempotencyCapacityError extends Error {
+  constructor(scope: string, limit: number) {
+    super(`idempotency key capacity reached for "${scope}" (limit=${limit})`);
+    this.name = 'IdempotencyCapacityError';
+  }
+}
+
 export function fnv1a32(input: string): number {
   let hash = 0x811c9dc5;
   for (let i = 0; i < input.length; i++) {
@@ -129,11 +136,16 @@ export class InMemoryStreams implements StreamBroker {
     this.streams.set(stream, kept);
   }
 
-  xaddDetailed(stream: string, fields: StreamFields, now = Date.now()): XAddDetailedResult {
-    let keys = this.seenKeys.get(stream);
+  xaddDetailed(
+    stream: string,
+    fields: StreamFields,
+    now = Date.now(),
+    dedupeScope = stream,
+  ): XAddDetailedResult {
+    let keys = this.seenKeys.get(dedupeScope);
     if (!keys) {
       keys = new Map();
-      this.seenKeys.set(stream, keys);
+      this.seenKeys.set(dedupeScope, keys);
     }
     const existing = keys.get(fields.idempotencyKey);
     if (existing) {
@@ -147,8 +159,13 @@ export class InMemoryStreams implements StreamBroker {
     }
 
     if (keys.size >= this.maxSeenKeys) {
-      const oldestKey = keys.keys().next().value;
-      if (oldestKey !== undefined) keys.delete(oldestKey);
+      for (const [k, meta] of keys.entries()) {
+        if (meta.expiresAt <= now) keys.delete(k);
+        if (keys.size < this.maxSeenKeys) break;
+      }
+      if (keys.size >= this.maxSeenKeys) {
+        throw new IdempotencyCapacityError(dedupeScope, this.maxSeenKeys);
+      }
     }
 
     const record: StreamRecord = {
@@ -276,6 +293,10 @@ export class RedisStreamBroker implements StreamBroker {
 
   constructor(private readonly url: string) {}
 
+  private deliveryKey(stream: string, group: string, id: string): string {
+    return `${stream}\0${group}\0${id}`;
+  }
+
   private async getClient(): Promise<any> {
     if (!this.client) {
       // eslint-disable-next-line @typescript-eslint/no-require-imports
@@ -307,7 +328,7 @@ export class RedisStreamBroker implements StreamBroker {
       local existing = redis.call('GET', KEYS[1])
       if existing then
         local decoded = cjson.decode(existing)
-        if decoded.payloadHash and ARGV[5] ~= '' and decoded.payloadHash ~= ARGV[5] then
+        if decoded.payloadHash and decoded.payloadHash ~= '' and ARGV[5] ~= '' and decoded.payloadHash ~= ARGV[5] then
           return {'CONFLICT', decoded.entryId}
         end
         return {'DUP', decoded.entryId}
@@ -341,8 +362,9 @@ export class RedisStreamBroker implements StreamBroker {
     if (!res || res.length === 0) return [];
     const out: StreamRecord[] = [];
     for (const msg of res[0].messages ?? []) {
-      const d = (this.deliveries.get(msg.id) ?? 0) + 1;
-      this.deliveries.set(msg.id, d);
+      const dKey = this.deliveryKey(stream, group, msg.id);
+      const d = (this.deliveries.get(dKey) ?? 0) + 1;
+      this.deliveries.set(dKey, d);
       out.push({
         id: msg.id,
         idempotencyKey: msg.message.idempotencyKey ?? '',
@@ -361,7 +383,7 @@ export class RedisStreamBroker implements StreamBroker {
 
   async xack(stream: string, group: string, id: string): Promise<number> {
     const client = await this.getClient();
-    this.deliveries.delete(id);
+    this.deliveries.delete(this.deliveryKey(stream, group, id));
     return client.xAck(stream, group, id);
   }
 
@@ -376,7 +398,7 @@ export class RedisStreamBroker implements StreamBroker {
       });
       cursor = claimed?.nextId ?? '0-0';
       for (const msg of claimed?.messages ?? []) {
-        const d = this.deliveries.get(msg.id) ?? 1;
+        const d = this.deliveries.get(this.deliveryKey(stream, group, msg.id)) ?? 1;
         out.push({
           id: msg.id,
           idempotencyKey: msg.message?.idempotencyKey ?? '',

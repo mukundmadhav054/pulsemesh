@@ -86,8 +86,7 @@ export class SlidingWindowRateLimiter {
         if (this.hits.size < this.maxBuckets) break;
       }
       if (this.hits.size >= this.maxBuckets) {
-        const oldest = this.hits.keys().next().value;
-        if (oldest !== undefined) this.hits.delete(oldest);
+        throw new RateLimitError(`rate limiter bucket capacity exceeded (${this.maxBuckets})`);
       }
     }
     const kept = (this.hits.get(bucket) ?? []).filter((t) => t > cutoff);
@@ -166,13 +165,18 @@ export class IngestService {
       payloadHash,
     });
 
-    const res = this.streams.xaddDetailed(targetStream, {
-      idempotencyKey,
-      partitionKey,
-      body,
-      type,
-      payloadHash,
-    });
+    const res = this.streams.xaddDetailed(
+      targetStream,
+      {
+        idempotencyKey,
+        partitionKey,
+        body,
+        type,
+        payloadHash,
+      },
+      Date.now(),
+      this.stream,
+    );
     if (res.conflict) {
       throw new IdempotencyConflictError(idempotencyKey);
     }

@@ -84,6 +84,7 @@ export class WorkerPool {
   private running = false;
   private loopPromise: Promise<void> | null = null;
   private inFlight = 0;
+  private replaySeq = 0;
 
   constructor(
     private readonly streams: InMemoryStreams,
@@ -235,7 +236,7 @@ export class WorkerPool {
     const idx = this.dlq.findIndex((e) => e.entryId === entryId);
     if (idx < 0) return null;
     const entry = this.dlq.splice(idx, 1)[0]!;
-    const replayKey = `${entry.idempotencyKey}:replay:${Date.now()}`;
+    const replayKey = `${entry.idempotencyKey}:replay:${entry.entryId}:${Date.now()}:${this.replaySeq++}`;
     const replayedEntryId = this.streams.xadd(entry.stream, {
       idempotencyKey: replayKey,
       partitionKey: entry.partitionKey,
