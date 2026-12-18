@@ -271,14 +271,18 @@ export class WorkerPool {
   async drain(timeoutMs = 5_000): Promise<void> {
     this.stop();
     const deadline = Date.now() + timeoutMs;
+    let loopStopped = this.loopPromise === null;
     if (this.loopPromise) {
+      const tracked = this.loopPromise.finally(() => {
+        loopStopped = true;
+      });
       const rem = Math.max(0, deadline - Date.now());
-      await Promise.race([this.loopPromise, this.sleep(rem)]);
+      await Promise.race([tracked, this.sleep(rem)]);
     }
     while (this.inFlight > 0 && Date.now() < deadline) {
       await this.sleep(10);
     }
-    if (this.batchWriter && this.inFlight === 0) {
+    if (this.batchWriter && loopStopped && this.inFlight === 0) {
       const rem = Math.max(0, deadline - Date.now());
       if (rem > 0) {
         await Promise.race([this.batchWriter.flush(), this.sleep(rem)]);
